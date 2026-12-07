@@ -1,0 +1,9 @@
+Copyright (c) 2026 extrapirattaz
+
+All rights reserved.
+
+No permission is granted to copy, modify, distribute or use this software, in source or
+binary form, without the prior written permission of the copyright holder.
+
+Third-party components bundled in the executable keep their own licenses: vgamepad (MIT),
+ViGEmClient (MIT), Python (PSF License), Tcl/Tk (BSD-style license).

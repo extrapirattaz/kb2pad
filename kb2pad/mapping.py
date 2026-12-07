@@ -1,0 +1,241 @@
+"""Key values (0..1) -> gamepad state. Pure functions, no I/O."""
+import json
+import math
+from dataclasses import dataclass, field
+from pathlib import Path
+
+AXES = ("LX-", "LX+", "LY-", "LY+", "RX-", "RX+", "RY-", "RY+")  # Y+ = up
+TRIGGERS = ("LT", "RT")
+BUTTONS = ("A", "B", "X", "Y", "LB", "RB", "BACK", "START", "GUIDE", "LS", "RS", "UP", "DOWN", "LEFT", "RIGHT")
+TARGETS = AXES + TRIGGERS + BUTTONS
+ANALOG_TARGETS = set(AXES + TRIGGERS)
+
+# Names shown in the UI for each pad type
+X360_NAMES = {"LB": "LB", "RB": "RB", "LT": "LT", "RT": "RT", "BACK": "Back", "START": "Start", "GUIDE": "Guide",
+              "LS": "L3", "RS": "R3", "UP": "Croix ↑", "DOWN": "Croix ↓", "LEFT": "Croix ←", "RIGHT": "Croix →"}
+DS4_NAMES = {"A": "✕", "B": "○", "X": "□", "Y": "△", "LB": "L1", "RB": "R1", "LT": "L2", "RT": "R2",
+             "BACK": "Share", "START": "Options", "GUIDE": "PS", "LS": "L3", "RS": "R3",
+             "UP": "Croix ↑", "DOWN": "Croix ↓", "LEFT": "Croix ←", "RIGHT": "Croix →"}
+AXIS_NAMES = {"LX-": "Stick G ←", "LX+": "Stick G →", "LY+": "Stick G ↑", "LY-": "Stick G ↓",
+              "RX-": "Stick D ←", "RX+": "Stick D →", "RY+": "Stick D ↑", "RY-": "Stick D ↓"}
+
+
+def target_name(target, pad):
+    return AXIS_NAMES.get(target) or (DS4_NAMES if pad == "ds4" else X360_NAMES).get(target, target)
+
+
+def short_name(target, pad):
+    """Fits on a 1u key: G↑ = left stick up, D← = right stick left, ✚↓ = d-pad down."""
+    if target in AXIS_NAMES:
+        return AXIS_NAMES[target].replace("Stick ", "").replace(" ", "")
+    return target_name(target, pad).replace("Croix ", "✚")
+
+
+DEFAULT_PROFILE = {
+    "pad": "x360",          # x360 | ds4
+    "layout": "auto",       # auto | ansi | iso
+    "deadzone": 0.05,       # key travel below this counts as 0 (Hall-effect noise at rest)
+    "button_threshold": 0.5,
+    "block_keys": True,     # mapped keys stop reaching the game while the pad is on and its window is in front
+    "toggle_key": "Ins",    # turns the pad on/off from inside a game (Esc is reserved for the emergency stop)
+    "toggle_mode": "press",       # press | double | hold
+    "mouse_stick": "right",       # right | left | off: mouse motion drives this stick (the game camera)
+    "mouse_convert": True,        # fast moves keep the stick over until the camera has caught up (else: dropped)
+    "mouse_dpi": 800.0,          # counts per inch sent by the mouse (set in its own software)
+    "mouse_cm360": 30.0,          # cm of mouse travel for a full camera turn (the feel, like in a PC game)
+    "stick_turn_time": 2.0,       # seconds the game takes for a full turn, stick held fully over
+    "mouse_antideadzone": 0.2,    # jumps over the game's own stick dead zone so slow moves still turn
+    "map": {"W": "LY+", "S": "LY-", "A": "LX-", "D": "LX+",
+            "I": "RY+", "K": "RY-", "J": "RX-", "L": "RX+",
+            "U": "LT", "O": "RT", "Q": "LB", "E": "RB",
+            "Space": "A", "C": "B", "R": "X", "F": "Y", "LShift": "LS", "H": "RS",
+            "Tab": "BACK", "Enter": "START",
+            "Up": "UP", "Down": "DOWN", "Left": "LEFT", "Right": "RIGHT",
+            "MouseR": "LT", "MouseL": "RT", "MouseM": "RS", "WheelUp": "RB", "WheelDown": "LB"},
+}
+MOUSE_PAYOUT = 0.03   # s: the turn owed is paid out over about this time (games read the pad once per frame)
+MOUSE_BACKLOG = 1.0   # s at full deflection: most turn still owed after a fast flick, the rest is dropped
+WHEEL_PRESS = 0.05    # s a wheel notch holds its button (3 frames at 60 fps)
+WHEEL_GAP = 0.05      # s released before the next notch, so the game counts each one
+WHEEL_QUEUE = 5       # notches waiting at most: a long spin does not keep pressing for seconds
+DOUBLE_TAP = 0.4      # s between the two presses of a double tap
+HOLD_TIME = 0.8       # s a key is held for the "hold" gesture
+EMERGENCY_HOLD = 1.5  # s Esc is held to force the pad off
+
+
+@dataclass(frozen=True)
+class PadState:
+    lx: float = 0.0
+    ly: float = 0.0
+    rx: float = 0.0
+    ry: float = 0.0
+    lt: float = 0.0
+    rt: float = 0.0
+    buttons: frozenset = field(default_factory=frozenset)
+
+
+NEUTRAL = PadState()
+
+
+def _clamp_circle(x, y):
+    m = math.hypot(x, y)
+    return (x / m, y / m) if m > 1.0 else (x, y)
+
+
+def mouse_rates(dpi, cm360, turn_time):
+    """(degrees of camera per mouse count, degrees per second with the stick fully over)."""
+    return 360.0 * 2.54 / (dpi * cm360), 360.0 / turn_time
+
+
+class MouseStick:
+    """Mouse displacement -> stick deflection. A mouse move is an angle; a stick is a turn rate (0..1 of the game's
+    full speed). The angle owed is paid out at up to full deflection, so a flick faster than the stick keeps turning
+    until it has caught up, and the total turn matches the mouse. catch_up=False keeps only what full deflection pays
+    out at once: the stick follows the mouse speed and the surplus is dropped, like a plain mouse-to-stick mapping.
+    Call once per loop tick with the raw counts."""
+
+    def __init__(self):
+        self.ax = self.ay = 0.0  # camera turn still owed, degrees
+        self.x = self.y = 0.0    # deflection sent, before the anti-dead zone
+
+    def update(self, dx, dy, dt, deg_per_count, rate, antideadzone=0.2, catch_up=True):
+        self.ax += dx * deg_per_count
+        self.ay -= dy * deg_per_count  # mouse up (dy < 0) = stick up
+        owed, cap = math.hypot(self.ax, self.ay), rate * (MOUSE_BACKLOG if catch_up else MOUSE_PAYOUT)
+        if owed > cap:
+            self.ax, self.ay = self.ax * cap / owed, self.ay * cap / owed
+        if dt <= 0:
+            return self.output(antideadzone)
+        k = min(1.0, dt / MOUSE_PAYOUT) / (rate * dt)
+        x, y = _clamp_circle(self.ax * k, self.ay * k)
+        if math.hypot(x, y) < 0.01:  # crumbs below 1 % of the stick: forget them
+            x = y = self.ax = self.ay = 0.0
+        self.ax -= x * rate * dt
+        self.ay -= y * rate * dt
+        self.x, self.y = x, y
+        return self.output(antideadzone)
+
+    def output(self, antideadzone):
+        x, y = self.x, self.y
+        m = math.hypot(x, y)
+        if m < 0.01:
+            return 0.0, 0.0
+        k = (antideadzone + (1.0 - antideadzone) * m) / m
+        return x * k, y * k
+
+
+class WheelPulses:
+    """Wheel notches (one direction) -> presses: each notch holds the button WHEEL_PRESS s, then WHEEL_GAP s released,
+    so n notches are n presses the game can count. add() and value() run on the loop thread."""
+
+    def __init__(self):
+        self.queued = 0
+        self.since = None  # start of the current press + gap
+
+    def add(self, n):
+        self.queued = min(WHEEL_QUEUE, self.queued + n)
+
+    def value(self, t):
+        if self.since is not None and t - self.since >= WHEEL_PRESS + WHEEL_GAP:
+            self.since = None
+        if self.since is None and self.queued:
+            self.queued, self.since = self.queued - 1, t
+        return 1.0 if self.since is not None and t - self.since < WHEEL_PRESS else 0.0
+
+
+def compute(values, mapping, deadzone=0.05, threshold=0.5, mouse=(0.0, 0.0), mouse_stick="off"):
+    """values: {key name: 0..1}; mapping: {key name: target}. Several keys on one target: the deepest wins.
+    mouse: (x, y) stick deflection from MouseStick, added to the stick named by mouse_stick."""
+    level = dict.fromkeys(AXES + TRIGGERS, 0.0)
+    buttons = set()
+    for key, target in mapping.items():
+        v = values.get(key, 0.0)
+        if target in level:
+            v = 0.0 if v <= deadzone else min(1.0, (v - deadzone) / (1.0 - deadzone))
+            level[target] = max(level[target], v)
+        elif target in BUTTONS and v >= threshold:
+            buttons.add(target)
+    mlx, mly = mouse if mouse_stick == "left" else (0.0, 0.0)
+    mrx, mry = mouse if mouse_stick == "right" else (0.0, 0.0)
+    lx, ly = _clamp_circle(level["LX+"] - level["LX-"] + mlx, level["LY+"] - level["LY-"] + mly)
+    rx, ry = _clamp_circle(level["RX+"] - level["RX-"] + mrx, level["RY+"] - level["RY-"] + mry)
+    return PadState(lx, ly, rx, ry, level["LT"], level["RT"], frozenset(buttons))
+
+
+PROFILE_PATH = Path.home() / "AppData" / "Roaming" / "kb2pad" / "profile.json"
+
+
+CHOICES = {"pad": ("x360", "ds4"), "layout": ("auto", "ansi", "iso"), "mouse_stick": ("right", "left", "off"),
+           "toggle_mode": ("press", "double", "hold")}
+RANGES = {"deadzone": (0.0, 0.5), "button_threshold": (0.05, 1.0), "mouse_antideadzone": (0.0, 0.9),
+          "mouse_dpi": (100.0, 32000.0), "mouse_cm360": (2.0, 200.0), "stick_turn_time": (0.2, 10.0)}
+EMERGENCY_KEY = "Esc"
+
+
+class KeyGesture:
+    """Presses of one key -> a trigger. mode: press (each press), double (two presses within DOUBLE_TAP s),
+    hold (held for `hold` s). event() runs on each press/release; poll() on every loop tick (a held key sends nothing)."""
+
+    def __init__(self, mode="press", hold=HOLD_TIME):
+        self.mode, self.hold = mode, hold
+        self._down_at = None
+        self._last_tap = None
+        self._fired = False
+
+    def event(self, down, t):
+        if not down:
+            self._down_at = None
+            return False
+        self._down_at, self._fired = t, False
+        if self.mode == "press":
+            return True
+        if self.mode == "double":
+            if self._last_tap is not None and t - self._last_tap <= DOUBLE_TAP:
+                self._last_tap = None
+                return True
+            self._last_tap = t
+        return False
+
+    def poll(self, t):
+        since = self._down_at  # read once: the hook thread may clear it meanwhile
+        if self.mode != "hold" or since is None or self._fired or t - since < self.hold:
+            return False
+        self._fired = True
+        return True
+
+
+def load_profile(path=None):
+    """Defaults, overridden by the saved file. The file is untrusted: every value is checked or clamped."""
+    from .keys import MOUSE, USAGE
+    p = json.loads(json.dumps(DEFAULT_PROFILE))
+    try:
+        saved = json.loads(Path(path or PROFILE_PATH).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return p
+    if not isinstance(saved, dict):
+        return p
+    known = set(USAGE) | set(MOUSE)
+    for k, (lo, hi) in RANGES.items():
+        v = saved.get(k)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+            p[k] = min(hi, max(lo, float(v)))
+    for k, allowed in CHOICES.items():
+        if saved.get(k) in allowed:
+            p[k] = saved[k]
+    for k in ("block_keys", "mouse_convert"):
+        if isinstance(saved.get(k), bool):
+            p[k] = saved[k]
+    # 0.1 profiles (no toggle_mode) only stored the old fixed default, ScrLk, missing on many keyboards
+    if saved.get("toggle_key") in USAGE and saved["toggle_key"] != EMERGENCY_KEY and "toggle_mode" in saved:
+        p["toggle_key"] = saved["toggle_key"]
+    if isinstance(saved.get("map"), dict):
+        p["map"] = {k: t for k, t in saved["map"].items() if k in known and t in TARGETS}
+    return p
+
+
+def save_profile(profile, path=None):
+    path = Path(path or PROFILE_PATH)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(profile, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(path)
