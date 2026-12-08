@@ -15,9 +15,11 @@ user32 = ctypes.WinDLL("user32", use_last_error=True)
 k32 = ctypes.WinDLL("kernel32", use_last_error=True)
 WH_KEYBOARD_LL, WH_MOUSE_LL = 13, 14
 WM_KEYDOWN, WM_SYSKEYDOWN, WM_QUIT, WM_INPUT, WM_MOUSEMOVE = 0x100, 0x104, 0x12, 0x00FF, 0x200
+WM_REHOOK = 0x8001  # WM_APP + 1: reinstall the hooks (hooks belong to the thread that set them)
+THREAD_PRIORITY_TIME_CRITICAL = 15
 WM_MOUSEWHEEL, WHEEL_DELTA = 0x20A, 120  # one notch; high-resolution wheels send fractions of it
 LLKHF_EXTENDED = 0x01
-RID_INPUT, RIM_TYPEMOUSE, RIDEV_INPUTSINK, MOUSE_MOVE_ABSOLUTE = 0x10000003, 0, 0x100, 0x01
+RID_INPUT, RIM_TYPEMOUSE, RIM_TYPEKEYBOARD, RIDEV_INPUTSINK, MOUSE_MOVE_ABSOLUTE = 0x10000003, 0, 1, 0x100, 0x01
 HWND_MESSAGE = wt.HWND(-3)
 # mouse message -> (button name, is_down); X buttons are resolved from mouseData
 MOUSE_MSG = {0x201: ("MouseL", True), 0x202: ("MouseL", False), 0x204: ("MouseR", True), 0x205: ("MouseR", False),
@@ -71,6 +73,9 @@ user32.GetRawInputData.restype = wt.UINT
 user32.GetRawInputData.argtypes = [wt.HANDLE, wt.UINT, ctypes.c_void_p, ctypes.POINTER(wt.UINT), wt.UINT]
 user32.RegisterRawInputDevices.argtypes = [ctypes.c_void_p, wt.UINT, wt.UINT]
 k32.GetModuleHandleW.restype = wt.HMODULE
+k32.GetTickCount.restype = wt.DWORD
+k32.GetCurrentThread.restype = wt.HANDLE
+k32.SetThreadPriority.argtypes = [wt.HANDLE, ctypes.c_int]
 
 
 class InputHook:
@@ -94,6 +99,11 @@ class InputHook:
         self._tid = None
         self._ready = threading.Event()
         self.error = None
+        self._hooks = []
+        # watchdog: tick of the last event a hook saw, and of the last raw input with content (raw input reaches us
+        # even when Windows has dropped the hooks; GetLastInputInfo is no good: other devices update it constantly)
+        self.last_event = self.last_raw = k32.GetTickCount()
+        self.rehooks = 0
 
     def _press(self, name, is_down):
         """Returns True to swallow the event. A release is swallowed only if its press was,
@@ -123,44 +133,60 @@ class InputHook:
 
     def _on_kb(self, code, wparam, lparam):
         if code == 0:
-            k = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
-            name = name_from_hook(k.vkCode, k.scanCode, k.flags & LLKHF_EXTENDED)
-            # injected keys count too (AutoHotkey, macro tools, tests)
-            if name and self._press(name, wparam in (WM_KEYDOWN, WM_SYSKEYDOWN)):
-                return 1
+            self.last_event = k32.GetTickCount()
+            try:
+                k = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+                name = name_from_hook(k.vkCode, k.scanCode, k.flags & LLKHF_EXTENDED)
+                # injected keys count too (AutoHotkey, macro tools, tests)
+                if name and self._press(name, wparam in (WM_KEYDOWN, WM_SYSKEYDOWN)):
+                    return 1
+            except Exception:  # an error must never kill the system hook: let the key through
+                pass
         return user32.CallNextHookEx(None, code, wparam, lparam)
 
     def _on_mouse(self, code, wparam, lparam):
         if code == 0:
-            if wparam == WM_MOUSEMOVE:
-                if self.should_block_move():
+            self.last_event = k32.GetTickCount()
+            try:
+                if self._mouse_event(wparam, lparam):
                     return 1
-            elif wparam == WM_MOUSEWHEEL:
-                m = ctypes.cast(lparam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
-                delta = ctypes.c_short(m.mouseData >> 16).value
-                with self._mlock:
-                    self._wheel += delta
-                if delta and self.should_block("WheelUp" if delta > 0 else "WheelDown"):
-                    return 1
-            elif wparam in MOUSE_MSG:
-                name, is_down = MOUSE_MSG[wparam]
-                if name == "X":
-                    m = ctypes.cast(lparam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
-                    name = "Mouse4" if (m.mouseData >> 16) == 1 else "Mouse5"
-                if self._press(name, is_down):
-                    return 1
+            except Exception:
+                pass
         return user32.CallNextHookEx(None, code, wparam, lparam)
+
+    def _mouse_event(self, wparam, lparam):
+        """True to swallow the mouse event."""
+        if wparam == WM_MOUSEMOVE:
+            return self.should_block_move()
+        if wparam == WM_MOUSEWHEEL:
+            m = ctypes.cast(lparam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
+            delta = ctypes.c_short(m.mouseData >> 16).value
+            with self._mlock:
+                self._wheel += delta
+            return bool(delta) and self.should_block("WheelUp" if delta > 0 else "WheelDown")
+        if wparam in MOUSE_MSG:
+            name, is_down = MOUSE_MSG[wparam]
+            if name == "X":
+                m = ctypes.cast(lparam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
+                name = "Mouse4" if (m.mouseData >> 16) == 1 else "Mouse5"
+            return self._press(name, is_down)
+        return False
 
     def _on_wnd(self, hwnd, msg, wparam, lparam):
         if msg == WM_INPUT:
             r = RAWMOUSE()
             n = wt.UINT(ctypes.sizeof(r))
             hdr = 8 + 2 * ctypes.sizeof(ctypes.c_void_p)
-            if user32.GetRawInputData(lparam, RID_INPUT, ctypes.byref(r), ctypes.byref(n), hdr) != 0xFFFFFFFF \
-                    and r.type == RIM_TYPEMOUSE and not r.flags & MOUSE_MOVE_ABSOLUTE:
-                with self._mlock:
-                    self._dx += r.dx
-                    self._dy += r.dy
+            if user32.GetRawInputData(lparam, RID_INPUT, ctypes.byref(r), ctypes.byref(n), hdr) != 0xFFFFFFFF:
+                if r.type == RIM_TYPEKEYBOARD:
+                    self.last_raw = k32.GetTickCount()
+                elif r.type == RIM_TYPEMOUSE:
+                    if r.dx or r.dy or r.buttons & 0xFFFF:  # a report without content calls no hook
+                        self.last_raw = k32.GetTickCount()
+                    if not r.flags & MOUSE_MOVE_ABSOLUTE:
+                        with self._mlock:
+                            self._dx += r.dx
+                            self._dy += r.dy
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
     def take_mouse(self):
@@ -174,25 +200,54 @@ class InputHook:
             self._wheel -= n * WHEEL_DELTA
         return n
 
+    def _install(self, inst):
+        """New hooks first, then the old ones go: no instant without a hook. Runs on the hook thread."""
+        old = self._hooks
+        self._hooks = [user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._kproc, inst, 0),
+                       user32.SetWindowsHookExW(WH_MOUSE_LL, self._mproc, inst, 0)]
+        for h in old:
+            if h:
+                user32.UnhookWindowsHookEx(h)
+        self.last_event = k32.GetTickCount()
+        return all(self._hooks)
+
     def _run(self):
         self._tid = k32.GetCurrentThreadId()
+        # Windows silently removes a low-level hook that answers too late (LowLevelHooksTimeout): never wait on a
+        # busy CPU.
+        k32.SetThreadPriority(k32.GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL)
         inst = k32.GetModuleHandleW(None)
         wc = WNDCLASS(proc=self._wproc, inst=inst, name="kb2pad_raw")
         user32.RegisterClassW(ctypes.byref(wc))
         hwnd = user32.CreateWindowExW(0, "kb2pad_raw", "kb2pad", 0, 0, 0, 0, 0, HWND_MESSAGE, None, inst, None)
-        rid = RAWINPUTDEVICE(0x01, 0x02, RIDEV_INPUTSINK, hwnd)  # generic desktop / mouse, even in background
-        hooks = [user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._kproc, inst, 0),
-                 user32.SetWindowsHookExW(WH_MOUSE_LL, self._mproc, inst, 0)]
-        if not (hwnd and all(hooks) and user32.RegisterRawInputDevices(ctypes.byref(rid), 1, ctypes.sizeof(rid))):
+        # generic desktop mouse and keyboard, even in background (a key the hook blocks never reaches raw input)
+        rid = (RAWINPUTDEVICE * 2)(RAWINPUTDEVICE(0x01, 0x02, RIDEV_INPUTSINK, hwnd),
+                                   RAWINPUTDEVICE(0x01, 0x06, RIDEV_INPUTSINK, hwnd))
+        if not (hwnd and self._install(inst)
+                and user32.RegisterRawInputDevices(rid, 2, ctypes.sizeof(RAWINPUTDEVICE))):
             self.error = ctypes.get_last_error() or -1
         self._ready.set()
         if not self.error:
             msg = wt.MSG()
             while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-                user32.DispatchMessageW(ctypes.byref(msg))
-        for h in hooks:
+                if msg.message == WM_REHOOK:
+                    self._install(inst)
+                    self.rehooks += 1
+                else:
+                    user32.DispatchMessageW(ctypes.byref(msg))
+        for h in self._hooks:
             if h:
                 user32.UnhookWindowsHookEx(h)
+
+    def lost(self, grace_ms=1000):
+        """True when raw input kept coming for grace_ms after the last event a hook saw: Windows dropped the hooks
+        (it does so, silently, to a hook that answers later than LowLevelHooksTimeout)."""
+        behind = (self.last_raw - self.last_event) & 0xFFFFFFFF  # tick counts wrap after 49 days
+        return grace_ms < behind < 0x80000000
+
+    def rehook(self):
+        if self._tid:
+            user32.PostThreadMessageW(self._tid, WM_REHOOK, 0, 0)
 
     def start(self):
         threading.Thread(target=self._run, name="input-hook", daemon=True).start()

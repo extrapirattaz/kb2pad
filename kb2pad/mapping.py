@@ -36,7 +36,8 @@ DEFAULT_PROFILE = {
     "layout": "auto",       # auto | ansi | iso
     "deadzone": 0.05,       # key travel below this counts as 0 (Hall-effect noise at rest)
     "button_threshold": 0.5,
-    "block_keys": True,     # mapped keys stop reaching the game while the pad is on and its window is in front
+    "block_mode": "all",    # pad on: all = every key, click and cursor move blocked everywhere (exclusive);
+                            # bound = only mapped ones, only in the bound window; off = nothing blocked
     "toggle_key": "Ins",    # turns the pad on/off from inside a game (Esc is reserved for the emergency stop)
     "toggle_mode": "press",       # press | double | hold
     "mouse_stick": "right",       # right | left | off: mouse motion drives this stick (the game camera)
@@ -45,6 +46,12 @@ DEFAULT_PROFILE = {
     "mouse_cm360": 30.0,          # cm of mouse travel for a full camera turn (the feel, like in a PC game)
     "stick_turn_time": 2.0,       # seconds the game takes for a full turn, stick held fully over
     "mouse_antideadzone": 0.2,    # jumps over the game's own stick dead zone so slow moves still turn
+    "game_curve": "linear",       # linear | expo: how the game turns the stick into camera speed
+    "game_curve_exp": 2.0,        # expo: camera speed = stick ** exp (after the dead zone); kb2pad compensates
+    # mouse acceleration, per axis: sensitivity x start for slow moves, x limit for fast ones, limit reached at speed
+    "accel_x_start": 1.0, "accel_x_limit": 1.0, "accel_x_speed": 20.0,
+    "accel_y_start": 1.0, "accel_y_limit": 1.0, "accel_y_speed": 20.0,
+    "accel_link": True,           # vertical uses the horizontal values
     "map": {"W": "LY+", "S": "LY-", "A": "LX-", "D": "LX+",
             "I": "RY+", "K": "RY-", "J": "RX-", "L": "RX+",
             "U": "LT", "O": "RT", "Q": "LB", "E": "RB",
@@ -98,14 +105,14 @@ class MouseStick:
         self.ax = self.ay = 0.0  # camera turn still owed, degrees
         self.x = self.y = 0.0    # deflection sent, before the anti-dead zone
 
-    def update(self, dx, dy, dt, deg_per_count, rate, antideadzone=0.2, catch_up=True):
+    def update(self, dx, dy, dt, deg_per_count, rate, antideadzone=0.2, catch_up=True, curve=1.0):
         self.ax += dx * deg_per_count
         self.ay -= dy * deg_per_count  # mouse up (dy < 0) = stick up
         owed, cap = math.hypot(self.ax, self.ay), rate * (MOUSE_BACKLOG if catch_up else MOUSE_PAYOUT)
         if owed > cap:
             self.ax, self.ay = self.ax * cap / owed, self.ay * cap / owed
         if dt <= 0:
-            return self.output(antideadzone)
+            return self.output(antideadzone, curve)
         k = min(1.0, dt / MOUSE_PAYOUT) / (rate * dt)
         x, y = _clamp_circle(self.ax * k, self.ay * k)
         if math.hypot(x, y) < 0.01:  # crumbs below 1 % of the stick: forget them
@@ -113,15 +120,36 @@ class MouseStick:
         self.ax -= x * rate * dt
         self.ay -= y * rate * dt
         self.x, self.y = x, y
-        return self.output(antideadzone)
+        return self.output(antideadzone, curve)
 
-    def output(self, antideadzone):
+    def output(self, antideadzone, curve=1.0):
+        """curve: the game's exponent (speed = stick ** curve past its dead zone); m ** (1 / curve) undoes it."""
         x, y = self.x, self.y
         m = math.hypot(x, y)
         if m < 0.01:
             return 0.0, 0.0
-        k = (antideadzone + (1.0 - antideadzone) * m) / m
+        k = (antideadzone + (1.0 - antideadzone) * m ** (1.0 / curve)) / m
         return x * k, y * k
+
+
+def accel_sens(v, start, limit, speed):
+    """Sensitivity multiplier at mouse speed v (cm/s). The gain (output speed per input speed) ramps from start to
+    limit, reached at `speed`, then stays: so the output speed always rises with the input speed, even when limit
+    < start. Gain mode, linear with an input cap, as in Raw Accel."""
+    if v <= speed:
+        return start + (limit - start) * v / (2.0 * speed)
+    return limit + (start - limit) * speed / (2.0 * v)
+
+
+def accelerate(dx, dy, dt, dpi, p):
+    """Mouse counts of one tick -> counts after the acceleration curves of profile p (speed = whole move, so a
+    diagonal gets one multiplier per axis)."""
+    if dt <= 0 or not (dx or dy):
+        return dx, dy
+    v = math.hypot(dx, dy) * 2.54 / dpi / dt
+    ax = "x" if p["accel_link"] else "y"
+    return (dx * accel_sens(v, p["accel_x_start"], p["accel_x_limit"], p["accel_x_speed"]),
+            dy * accel_sens(v, p[f"accel_{ax}_start"], p[f"accel_{ax}_limit"], p[f"accel_{ax}_speed"]))
 
 
 class WheelPulses:
@@ -166,10 +194,15 @@ PROFILE_PATH = Path.home() / "AppData" / "Roaming" / "kb2pad" / "profile.json"
 
 
 CHOICES = {"pad": ("x360", "ds4"), "layout": ("auto", "ansi", "iso"), "mouse_stick": ("right", "left", "off"),
-           "toggle_mode": ("press", "double", "hold")}
+           "toggle_mode": ("press", "double", "hold"), "block_mode": ("all", "bound", "off"),
+           "game_curve": ("linear", "expo")}
 RANGES = {"deadzone": (0.0, 0.5), "button_threshold": (0.05, 1.0), "mouse_antideadzone": (0.0, 0.9),
-          "mouse_dpi": (100.0, 32000.0), "mouse_cm360": (2.0, 200.0), "stick_turn_time": (0.2, 10.0)}
+          "mouse_dpi": (100.0, 32000.0), "mouse_cm360": (2.0, 200.0), "stick_turn_time": (0.2, 10.0),
+          "game_curve_exp": (1.0, 4.0)}
+for _a in "xy":
+    RANGES.update({f"accel_{_a}_start": (0.2, 4.0), f"accel_{_a}_limit": (0.2, 4.0), f"accel_{_a}_speed": (1.0, 200.0)})
 EMERGENCY_KEY = "Esc"
+TOGGLE_MOUSE = ("Mouse4", "Mouse5")  # side buttons can be the on/off key; the main buttons are needed to click
 
 
 class KeyGesture:
@@ -222,11 +255,14 @@ def load_profile(path=None):
     for k, allowed in CHOICES.items():
         if saved.get(k) in allowed:
             p[k] = saved[k]
-    for k in ("block_keys", "mouse_convert"):
+    for k in ("mouse_convert", "accel_link"):
         if isinstance(saved.get(k), bool):
             p[k] = saved[k]
+    if "block_mode" not in saved and saved.get("block_keys") is False:  # 0.3 and older: block_keys on/off
+        p["block_mode"] = "off"
     # 0.1 profiles (no toggle_mode) only stored the old fixed default, ScrLk, missing on many keyboards
-    if saved.get("toggle_key") in USAGE and saved["toggle_key"] != EMERGENCY_KEY and "toggle_mode" in saved:
+    tk = saved.get("toggle_key")
+    if (tk in USAGE or tk in TOGGLE_MOUSE) and tk != EMERGENCY_KEY and "toggle_mode" in saved:
         p["toggle_key"] = saved["toggle_key"]
     if isinstance(saved.get("map"), dict):
         p["map"] = {k: t for k, t in saved["map"].items() if k in known and t in TARGETS}

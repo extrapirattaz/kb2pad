@@ -1,5 +1,5 @@
-"""Test window for the end-to-end scripts (its own process, like a game or another app). Logs every key and wheel
-notch it receives. Usage: win.py NAME X Y LOGFILE. Prints its window handle, closes itself after 90 s."""
+"""Test window for the end-to-end scripts (its own process, like a game or another app). Logs every key, click and
+wheel notch it receives. Usage: win.py NAME X Y LOGFILE. Prints its window handle, closes itself after 90 s."""
 import sys
 import tkinter as tk
 
@@ -19,6 +19,7 @@ def got(text):
 
 root.bind("<KeyPress>", lambda e: got(e.keysym))
 root.bind("<MouseWheel>", lambda e: got("wheel_up" if e.delta > 0 else "wheel_down"))
+root.bind("<ButtonPress>", lambda e: got(f"click{e.num}"))
 root.update()
 print(int(root.wm_frame(), 16), flush=True)
 root.after(90000, root.destroy)

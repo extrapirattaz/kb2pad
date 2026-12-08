@@ -2,6 +2,7 @@
 SendInput mouse counts and wheel notches -> kb2pad's hooks -> virtual pad -> read back through XInput, as a game does.
 Each run starts kb2pad in its own process with a test profile (USERPROFILE redirected: the real profile is untouched).
 Usage: python tests/e2e/e2e_mouse_wheel.py [path to kb2pad.exe]   (no argument: the source, run.pyw)"""
+import ctypes
 import json
 import math
 import os
@@ -12,8 +13,8 @@ import threading
 import time
 from pathlib import Path
 
-from winput import (MOVE, ROOT, WHEEL, XB_LB, XB_RB, RawMouse, Win, check, click, connected, cursor, key, mouse, press,
-                    send, summary, u, xinput)
+from winput import (LEFT_DOWN, LEFT_UP, MOVE, ROOT, WHEEL, XB_LB, XB_RB, RawMouse, Win, burners, check, click,
+                    connected, cursor, key, mouse, press, send, summary, u, xinput)
 
 from kb2pad import __version__
 from kb2pad.mapping import DEFAULT_PROFILE, MOUSE_PAYOUT, mouse_rates
@@ -38,12 +39,13 @@ class Sampler(threading.Thread):
                 self.samples.append((time.perf_counter(), s.rx / 32767, s.buttons))
             time.sleep(0.001)
 
-    def turned(self, t0, t1):
-        """Camera turn (deg) of a game whose stick dead zone is AD, the one kb2pad jumps over."""
+    def turned(self, t0, t1, curve=1.0):
+        """Camera turn (deg) of a game whose stick dead zone is AD, the one kb2pad jumps over, and whose response is
+        stick ** curve past it (1 = linear)."""
         pts = [s for s in self.samples if t0 <= s[0] <= t1]
         total = 0.0
         for (ta, x, _), (tb, _, _) in zip(pts, pts[1:]):
-            total += math.copysign(max(0.0, (abs(x) - AD) / (1 - AD)), x) * RATE * (tb - ta)
+            total += math.copysign(max(0.0, (abs(x) - AD) / (1 - AD)) ** curve, x) * RATE * (tb - ta)
         return total
 
     def presses(self, t0, t1, bit):
@@ -107,14 +109,14 @@ def flick(counts=3000, parts=5):  # in 50 ms: far faster than the stick turns
         time.sleep(0.01)
 
 
-def measure(sampler, raw, action, settle):
+def measure(sampler, raw, action, settle, curve=1.0):
     """(turn measured on the pad, turn the mouse asked for, injected counts, counts from a real mouse meanwhile)."""
     t0 = time.perf_counter()
     action()
     time.sleep(settle)
     t1 = time.perf_counter()
     inj, phys, _ = raw.between(t0, t1 - 0.15)  # a move in the last instant is not paid out yet
-    return sampler.turned(t0, t1), (inj + phys) * DPC, inj, phys
+    return sampler.turned(t0, t1, curve), (inj + phys) * DPC, inj, phys
 
 
 def wheel(game, sampler, up=3, down=2):
@@ -135,14 +137,18 @@ def close(a, b, tol):
     return abs(a - b) <= tol * abs(b)
 
 
-def main(target):
-    print(f"target: {target or 'source (run.pyw)'} | {DPC:.4f} deg/count, stick {RATE:.0f} deg/s, dead zone {AD}")
+def main(target, stress=False):
+    print(f"target: {target or 'source (run.pyw)'} | {DPC:.4f} deg/count, stick {RATE:.0f} deg/s, dead zone {AD}"
+          + (" | under full CPU load" if stress else ""))
     prev_fg, prev_pos = u.GetForegroundWindow(), cursor()
+    load = burners(400) if stress else []
+    if stress:  # the sampler reads the pad like a game: keep it above the busy processes too
+        ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x80)
     game = Win("jeu", 700, 300)
     raw = RawMouse()
     try:
         # A. calculation on, nothing blocked: the stick turns the camera exactly as far as the mouse moved
-        proc, s = start_kb2pad(target, game, mouse_convert=True, block_keys=False)
+        proc, s = start_kb2pad(target, game, mouse_convert=True, block_mode="off")
         try:
             u.SetCursorPos(*game.center)
             got, want, inj, phys = measure(s, raw, slow_move, 0.6)
@@ -160,7 +166,7 @@ def main(target):
             stop_kb2pad(proc, s)
 
         # B. calculation off: slow moves unchanged, the surplus of a fast flick is dropped
-        proc, s = start_kb2pad(target, game, mouse_convert=False, block_keys=False)
+        proc, s = start_kb2pad(target, game, mouse_convert=False, block_mode="off")
         try:
             u.SetCursorPos(*game.center)
             got, want, inj, phys = measure(s, raw, slow_move, 0.6)
@@ -174,12 +180,39 @@ def main(target):
         finally:
             stop_kb2pad(proc, s)
 
-        # C. blocking on, game window bound: the wheel still drives the pad but never reaches the game
-        proc, s = start_kb2pad(target, game, mouse_convert=True, block_keys=True)
+        # D. the game slows small stick moves (exponent 2): kb2pad compensates, the turn still matches the mouse
+        proc, s = start_kb2pad(target, game, block_mode="off", game_curve="expo", game_curve_exp=2.0)
+        try:
+            u.SetCursorPos(*game.center)
+            got, want, inj, phys = measure(s, raw, slow_move, 0.6, curve=2.0)
+            check("D exponential game: slow move, same turn", close(got, want, 0.05),
+                  f"{got:.1f} deg for {want:.1f}, real mouse {phys:+d} counts")
+            got, want, inj, phys = measure(s, raw, flick, 1.5, curve=2.0)
+            check("D exponential game: fast flick, same turn", close(got, want, 0.05),
+                  f"{got:.1f} deg for {want:.1f}, real mouse {phys:+d} counts")
+        finally:
+            stop_kb2pad(proc, s)
+
+        # E. acceleration x2 at every speed (start = limit = 2): the camera turns twice as far
+        proc, s = start_kb2pad(target, game, block_mode="off", accel_x_start=2.0, accel_x_limit=2.0)
+        try:
+            u.SetCursorPos(*game.center)
+            got, want, inj, phys = measure(s, raw, slow_move, 0.8)
+            check("E acceleration x2: twice the turn", close(got, 2 * want, 0.05),
+                  f"{got:.1f} deg for 2 x {want:.1f}, real mouse {phys:+d} counts")
+        finally:
+            stop_kb2pad(proc, s)
+
+        # C. exclusive mode (default): the wheel still drives the pad but reaches no window, nor do clicks
+        proc, s = start_kb2pad(target, game, mouse_convert=True, block_mode="all")
         try:
             rb, lb, seen = wheel(game, s)
-            check("C wheel drives the pad in the bound window", (rb, lb) == (3, 2), f"RB {rb}, LB {lb}")
-            check("C wheel hidden from the bound window", not any(k.startswith("wheel") for k in seen), f"{seen}")
+            check("C wheel drives the pad in the exclusive mode", (rb, lb) == (3, 2), f"RB {rb}, LB {lb}")
+            check("C wheel hidden from the game window", not any(k.startswith("wheel") for k in seen), f"{seen}")
+            game.clear()
+            send(mouse(LEFT_DOWN), mouse(LEFT_UP))
+            time.sleep(0.3)
+            check("C click hidden from the game window", "click1" not in game.keys(), f"{game.keys()}")
             if u.GetForegroundWindow() == game.hwnd:  # Esc only ever goes to the test window
                 send(key("Esc", True))
                 time.sleep(1.8)
@@ -195,6 +228,8 @@ def main(target):
         finally:
             stop_kb2pad(proc, s)
     finally:
+        for p in load:
+            p.kill()
         game.proc.kill()
         u.SetCursorPos(*prev_pos)
         if prev_fg:
@@ -203,4 +238,5 @@ def main(target):
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1] if len(sys.argv) > 1 else None))
+    args = [a for a in sys.argv[1:] if a != "--stress"]
+    sys.exit(main(args[0] if args else None, "--stress" in sys.argv))

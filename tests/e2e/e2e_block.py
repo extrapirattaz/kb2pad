@@ -1,13 +1,18 @@
 """End-to-end check of kb2pad's protections with real Windows input (SendInput -> low-level hooks -> engine).
 Two test windows in their own processes stand for a game and another app (win.py); keys never reach the user's
-apps. Run with the project venv (needs vgamepad + ViGEmBus): python tests/e2e/e2e_block.py"""
+apps. Run with the project venv (needs vgamepad + ViGEmBus): python tests/e2e/e2e_block.py [--stress]
+--stress: the whole run under full CPU load (one busy process per logical CPU)."""
 import sys
 import time
 
-from winput import Win, check, click, cursor, key, mouse, pid_of, press, send, summary, u
+from winput import (LEFT_DOWN, LEFT_UP, WHEEL, Win, burners, check, click, cursor, key, mouse, pid_of, press, send,
+                    summary, u)
 
 from kb2pad.engine import OWN_PID, Engine, bindable
+from kb2pad.hook import user32
 from kb2pad.mapping import load_profile
+
+STRESS = "--stress" in sys.argv
 
 
 def alt_tab():
@@ -38,8 +43,17 @@ def tap_in(win, name, e):
     return win.keys(), held, btn
 
 
+def front(win):
+    """Brings a test window to the front without a click (clicks are blocked in the exclusive mode)."""
+    u.SetForegroundWindow(win.hwnd)
+    time.sleep(0.3)
+    return u.GetForegroundWindow() == win.hwnd
+
+
 prev_fg, prev_pos = u.GetForegroundWindow(), cursor()
+load = burners(240) if STRESS else []
 e = Engine(load_profile("none.json"))  # defaults (on/off key Ins); the real profile is neither read nor written
+e.profile["block_mode"] = "bound"      # B to F: the bound-window mode; G onwards: the exclusive mode (default)
 wins = []
 try:
     e.start()
@@ -114,7 +128,68 @@ try:
     check("E hold: off at 1.0 s", not e.active)
     send(key("Ins", False))
     time.sleep(0.1)
+
+    # G. exclusive mode: while on, no key, click, wheel notch or cursor move reaches any window
+    e.profile["block_mode"], e.toggle.mode = "all", "press"
+    press("Ins")
+    time.sleep(0.3)
+    check("G Ins turns the pad on (exclusive mode)", e.active)
+    got, held, _ = tap_in(game, "Z", e)
+    check("G unmapped Z hidden from the game, still seen by kb2pad", "z" not in got and held)
+    check("G cursor frozen", not moved(game))
+    game.clear()
+    u.SetCursorPos(*game.center)  # SetCursorPos is not input: it is never blocked
+    send(mouse(LEFT_DOWN), mouse(LEFT_UP), mouse(WHEEL, data=120))
+    time.sleep(0.3)
+    check("G click and wheel hidden from the game", not game.keys(), f"{game.keys()}")
+    alt_tab()
+    check("G Alt+Tab blocked: the game stays in front", u.GetForegroundWindow() == game.hwnd)
+    if front(other):
+        got, held, _ = tap_in(other, "W", e)
+        check("G another window in front: still blocked", "w" not in got and held and e.active)
+    else:
+        check("G test could bring the other window to the front", False)
+    if front(game):
+        game.clear()
+        press("Ins")
+        time.sleep(0.3)
+        check("G Ins turns the pad off and never reaches the game", not e.active and "insert" not in game.keys(),
+              f"{game.keys()}")
+        got, _, _ = tap_in(game, "Z", e)
+        check("G pad off: Z reaches the game again", "z" in got)
+
+    # I. watchdog: Windows silently drops a hook that answers too late; kb2pad sees raw input no hook saw and
+    #    reinstalls them. Simulated by removing the hooks; keys only ever go to the test window in front.
+    press("Ins")
+    time.sleep(0.3)
+    if e.active and u.GetForegroundWindow() == game.hwnd:
+        for h in e.hook._hooks:
+            user32.UnhookWindowsHookEx(h)
+        got, _, _ = tap_in(game, "Z", e)
+        check("I hooks removed: Z leaks to the game (the failure the watchdog must catch)", "z" in got)
+        t0 = time.perf_counter()
+        while not e.hook.rehooks and time.perf_counter() - t0 < 4.0:
+            tap_in(game, "Z", e)
+        check("I watchdog reinstalls the hooks", e.hook.rehooks >= 1, f"after {time.perf_counter() - t0:.1f} s")
+        time.sleep(0.2)
+        got, held, _ = tap_in(game, "Z", e)
+        check("I after the reinstall: Z blocked again", "z" not in got and held)
+    else:
+        check("I pad on in the game for the watchdog check", False)
+
+    # H. the bound game closes (or crashes): the pad turns itself off, nothing stays blocked
+    if e.active and e.bound_pid == pid_of(game.hwnd):
+        game.proc.kill()
+        time.sleep(0.5)
+        check("H game closed: pad off by itself", not e.active and e.notice and "fermé" in e.notice, f"{e.notice}")
+    else:
+        check("H pad bound to the game before closing it", False)
+
+    if STRESS:
+        check("S pad loop rate under full CPU load", e.hz >= 150, f"{e.hz:.0f} Hz, {len(load)} busy processes")
 finally:
+    for p in load:
+        p.kill()
     e.set_active(False)
     e.stop()
     for w in wins:

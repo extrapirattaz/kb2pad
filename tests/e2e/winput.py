@@ -36,7 +36,8 @@ class INPUT(ctypes.Structure):
     _fields_ = [("type", wt.DWORD), ("u", _U)]
 
 
-SCAN = {"W": (0x11, 0), "Space": (0x39, 0), "Esc": (0x01, 0), "LAlt": (0x38, 0), "Tab": (0x0F, 0), "Ins": (0x52, 1)}
+SCAN = {"W": (0x11, 0), "Z": (0x2C, 0), "Space": (0x39, 0), "Esc": (0x01, 0), "LAlt": (0x38, 0), "Tab": (0x0F, 0),
+        "Ins": (0x52, 1)}
 MOVE, LEFT_DOWN, LEFT_UP, WHEEL = 0x1, 0x2, 0x4, 0x800
 
 
@@ -153,6 +154,13 @@ class RawMouse:
         """(injected dx, physical dx, physical dy) received between t0 and t1."""
         ev = [e for e in self.events if t0 <= e[0] <= t1]
         return (sum(e[1] for e in ev if e[3]), sum(e[1] for e in ev if not e[3]), sum(e[2] for e in ev if not e[3]))
+
+
+def burners(seconds):
+    """Full CPU load: one busy process per logical CPU at normal priority, each ends by itself after `seconds`."""
+    import os
+    code = f"import time\nt = time.time() + {seconds}\nwhile time.time() < t: pass"
+    return [subprocess.Popen([sys.executable, "-c", code]) for _ in range(os.cpu_count() or 4)]
 
 
 results = []
